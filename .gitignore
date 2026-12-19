@@ -1,0 +1,24 @@
+# Node / TypeScript / Vite / Vitest
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+npm-debug.log*
+*.log
+
+# Runtime data
+data/
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment
+.env
+.env*.local

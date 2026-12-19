@@ -1,0 +1,10 @@
+{
+  "name": "Lattice",
+  "short_name": "Lattice",
+  "description": "Local-First Real-Time Collaborative Workspace powered by CRDTs, IndexedDB, and WebSockets",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0f172a",
+  "icons": []
+}
