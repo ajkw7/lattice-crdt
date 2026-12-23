@@ -173,7 +173,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   border-color: rgba(251, 191, 36, 0.3);
 }
 
-.status-pill.offline {
+.status-pill.offline,
+.status-pill.unauthorized {
   color: var(--rose);
   background: var(--rose-soft);
   border-color: rgba(251, 113, 133, 0.3);

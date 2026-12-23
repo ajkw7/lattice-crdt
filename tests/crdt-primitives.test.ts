@@ -152,6 +152,34 @@ describe('RgaText', () => {
     expect(t.resolveAnchor(anchor)).toBe(9);
   });
 
+  it('takes and returns cursor offsets in UTF-16 units, like the DOM', () => {
+    const local = new RgaText();
+    const remote = new RgaText();
+    const text = '\u{1f600}a\u{1f469}\u200d\u{1f4bb}b';
+    for (const op of local.computeLocalDiffOps(text, 'a')) {
+      if (op.kind === 'insert') remote.applyInsert(op.id, op.originLeft, op.value);
+    }
+
+    // Every offset a caret can have, as local and as remote cursor.
+    let offset = 0;
+    for (const ch of ['', ...Array.from(text)]) {
+      offset += ch.length;
+      const anchor = local.anchorAt(offset);
+      expect(local.resolveAnchor(anchor)).toBe(offset);
+      expect(remote.resolveAnchor(anchor)).toBe(offset);
+    }
+    expect(offset).toBe(text.length);
+    expect(local.resolveAnchor(local.anchorAt(999))).toBe(text.length);
+    // Inside a surrogate pair there is no character boundary; the one before is used.
+    expect(local.resolveAnchor(local.anchorAt(1))).toBe(0);
+
+    // A selection of "a" stays on "a" when someone inserts an emoji before it.
+    const selection = [local.anchorAt(2), local.anchorAt(3)];
+    local.applyInsert({ lamport: 100, replicaId: 'b' }, null, '\u{1f389}');
+    const [start, end] = selection.map((anchor) => local.resolveAnchor(anchor));
+    expect(local.toString().slice(start, end)).toBe('a');
+  });
+
   it('converges across 20 randomized arrival permutations from 4 replicas', () => {
     const replicas = ['r1', 'r2', 'r3', 'r4'];
     const allOps: RgaDiffOp[] = [];

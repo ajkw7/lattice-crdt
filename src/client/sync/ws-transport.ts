@@ -2,7 +2,8 @@ import type { ClientWsMessage, ServerWsMessage } from '../../shared/protocol/typ
 
 export type NetworkMode = 'online' | 'slow' | 'offline';
 
-export type TransportStatus = 'connected' | 'connecting' | 'reconnecting' | 'offline';
+/** 'unauthorized' means the server refused the room token; no further attempts are made. */
+export type TransportStatus = 'connected' | 'connecting' | 'reconnecting' | 'offline' | 'unauthorized';
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -22,6 +23,8 @@ export interface WsTransportOptions {
   onStatusChange: (status: TransportStatus) => void;
   webSocketFactory?: (url: string) => WebSocketLike;
   slowLatencyMs?: number;
+  /** Asked after a connection attempt failed; true stops the retries. */
+  isAccessDenied?: () => Promise<boolean>;
 }
 
 const WS_OPEN = 1;
@@ -37,6 +40,7 @@ export class WsTransport {
   private readonly onStatusChangeCb: (status: TransportStatus) => void;
   private readonly factory: (url: string) => WebSocketLike;
   private readonly slowLatencyMs: number;
+  private readonly isAccessDenied: () => Promise<boolean>;
 
   private ws: WebSocketLike | null = null;
   private networkMode: NetworkMode = 'online';
@@ -54,6 +58,7 @@ export class WsTransport {
     this.onMessageCb = options.onMessage;
     this.onStatusChangeCb = options.onStatusChange;
     this.slowLatencyMs = options.slowLatencyMs ?? 400;
+    this.isAccessDenied = options.isAccessDenied ?? (() => Promise.resolve(false));
     this.factory = options.webSocketFactory ?? ((u) => new WebSocket(u) as unknown as WebSocketLike);
   }
 
@@ -158,8 +163,10 @@ export class WsTransport {
     }
 
     this.ws = sock;
+    let opened = false;
 
     sock.onopen = () => {
+      opened = true;
       if (this.ws !== sock || this.disposed || this.networkMode === 'offline') return;
       this.attempt = 0;
       this.setStatus('connected');
@@ -204,8 +211,19 @@ export class WsTransport {
         this.setStatus('offline');
         return;
       }
-      this.scheduleReconnect();
+      if (opened) this.scheduleReconnect();
+      else void this.retryUnlessDenied();
     };
+  }
+
+  /** A refused upgrade looks like any other failure to a browser, so the reason is asked for separately. */
+  private async retryUnlessDenied(): Promise<void> {
+    this.setStatus('reconnecting');
+    const denied = await this.isAccessDenied().catch(() => false);
+    // The network mode may have been switched while waiting, which starts its own connection.
+    if (this.disposed || this.networkMode === 'offline' || this.ws || this.reconnectTimer) return;
+    if (denied) this.setStatus('unauthorized');
+    else this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {

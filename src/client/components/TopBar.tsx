@@ -3,6 +3,8 @@ import type { SyncEngineSnapshot } from '../sync/sync-engine.js';
 
 interface TopBarProps {
   snapshot: SyncEngineSnapshot;
+  /** False when the browser offers no IndexedDB and everything lives in memory. */
+  storageAvailable: boolean;
   isEmbed: boolean;
   splitDemo: boolean;
   inspectorOpen: boolean;
@@ -12,16 +14,18 @@ interface TopBarProps {
   onDisplayNameChange: (name: string) => void;
 }
 
-function initials(name: string): string {
+export function initials(name: unknown): string {
+  if (typeof name !== 'string') return '?';
   const parts = name.trim().split(/\s+/);
   if (parts.length >= 2) {
     return (parts[0][0] + parts[1][0]).toUpperCase();
   }
-  return name.slice(0, 2).toUpperCase() || '?';
+  return parts[0].slice(0, 2).toUpperCase() || '?';
 }
 
 export function TopBar({
   snapshot,
+  storageAvailable,
   isEmbed,
   splitDemo,
   inspectorOpen,
@@ -33,6 +37,8 @@ export function TopBar({
   let statusText: string;
   if (snapshot.syncStatus === 'offline') {
     statusText = snapshot.outboxCount > 0 ? `Offline · ${snapshot.outboxCount} queued` : 'Offline';
+  } else if (snapshot.syncStatus === 'unauthorized') {
+    statusText = 'Wrong or missing room token';
   } else if (snapshot.syncStatus === 'reconnecting') {
     statusText = 'Reconnecting…';
   } else if (snapshot.syncStatus === 'syncing') {
@@ -61,10 +67,40 @@ export function TopBar({
       </div>
 
       <div className="topbar-center">
-        <span className={`status-pill ${snapshot.syncStatus}`} title="Sync & connection state">
+        <span
+          className={`status-pill ${snapshot.syncStatus}`}
+          role={snapshot.syncStatus === 'unauthorized' ? 'alert' : undefined}
+          title={
+            snapshot.syncStatus === 'unauthorized'
+              ? 'The server refused the room token, so nothing is synced. Open the app with the right #token=… in the address.'
+              : 'Sync & connection state'
+          }
+        >
           <span className="status-dot" />
           <span>{statusText}</span>
         </span>
+
+        {snapshot.rejectedCount > 0 && (
+          <span
+            className="status-pill offline"
+            role="alert"
+            title="The server already holds different edits under the same ids, or an edit is too large to sync. These edits exist only on this device."
+          >
+            {snapshot.rejectedCount} edit(s) not accepted by server
+          </span>
+        )}
+
+        {(snapshot.storageError !== null || !storageAvailable) && (
+          <span
+            className="status-pill offline"
+            role="alert"
+            title={snapshot.storageError ?? 'This browser does not offer IndexedDB, so edits are lost when the tab closes unless they are synced.'}
+          >
+            {snapshot.unsavedCount > 0
+              ? `${snapshot.unsavedCount} edit(s) not saved on this device`
+              : 'Edits are not being saved on this device'}
+          </span>
+        )}
 
         <div className="segmented" role="group" aria-label="Network simulator">
           <button

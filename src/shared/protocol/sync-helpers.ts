@@ -1,3 +1,6 @@
+import type { RgaId } from '../crdt/rga-text.js';
+import { hasStandardId } from './compaction.js';
+import { SeqRangeSet } from './seq-ranges.js';
 import type { CrdtOp, VersionVector } from './types.js';
 
 export function mergeVersionVectors(a: VersionVector, b: VersionVector): VersionVector {
@@ -11,10 +14,25 @@ export function mergeVersionVectors(a: VersionVector, b: VersionVector): Version
 }
 
 /**
- * Returns operations in `ops` that are strictly newer than `targetVV` for their replica.
+ * Returns operations in `ops` that are strictly newer than `targetVV` for their replica and that
+ * the target did not list in `known`.
  */
-export function computeMissingOps(ops: readonly CrdtOp[], targetVV: VersionVector): CrdtOp[] {
-  return ops.filter((op) => op.seq > (targetVV[op.replicaId] ?? 0));
+export function computeMissingOps(ops: readonly CrdtOp[], targetVV: VersionVector, known?: SeqRangeSet): CrdtOp[] {
+  return ops.filter(
+    (op) => op.seq > (targetVV[op.replicaId] ?? 0) && !(known && hasStandardId(op) && known.has(op.replicaId, op.seq))
+  );
+}
+
+/**
+ * The seqs of ops that `vv` does not cover. A version vector stops at the first missing seq, and
+ * after a server lost its data the seqs that compaction dropped everywhere stay missing.
+ */
+export function seqsBeyond(ops: readonly CrdtOp[], vv: VersionVector): SeqRangeSet {
+  const seqs = new SeqRangeSet();
+  for (const op of ops) {
+    if (op.seq > (vv[op.replicaId] ?? 0) && hasStandardId(op)) seqs.add(op.replicaId, op.seq);
+  }
+  return seqs;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -32,7 +50,7 @@ function isHlc(value: unknown): boolean {
   );
 }
 
-function isRgaId(value: unknown): boolean {
+export function isRgaId(value: unknown): value is RgaId {
   return (
     isObject(value) &&
     typeof value.lamport === 'number' &&

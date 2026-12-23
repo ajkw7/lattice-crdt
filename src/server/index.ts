@@ -5,8 +5,13 @@ const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? '127.0.0.1';
 const dataDir = resolve(process.env.DATA_DIR ?? './data');
 const staticDir = resolve(process.env.STATIC_DIR ?? './dist/client');
+const roomToken = process.env.ROOM_TOKEN;
+const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
 
-const server = createSyncServer({ port, host, dataDir, staticDir });
+const server = createSyncServer({ port, host, dataDir, staticDir, roomToken, allowedOrigins });
 
 async function main(): Promise<void> {
   await server.start();

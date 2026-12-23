@@ -2,8 +2,9 @@ import { compareHlc, HlcClock, type HlcTimestamp } from './hlc.js';
 import { LwwRegister } from './lww-register.js';
 import { OrSet } from './or-set.js';
 import { RgaText, type RgaId, type RgaStats } from './rga-text.js';
+import { SeqRangeSet } from '../protocol/seq-ranges.js';
 import { computeMissingOps } from '../protocol/sync-helpers.js';
-import type { CrdtOp, CrdtOpPayload, TaskPriority, VersionVector } from '../protocol/types.js';
+import type { CrdtOp, CrdtOpPayload, SeqRanges, TaskPriority, VersionVector } from '../protocol/types.js';
 
 export const DOC_ACCENT_COLORS = [
   '#38bdf8',
@@ -94,8 +95,8 @@ function makeShortId(prefix: string, replicaId: string, seq: number): string {
  * - Document tasks: OR-Set membership + RGA ordering + LWW fields
  */
 export class WorkspaceCRDT {
-  readonly replicaId: string;
-  private readonly clock: HlcClock;
+  private localReplicaId: string;
+  private clock: HlcClock;
   private seq = 0;
 
   private readonly appliedOpIds = new Set<string>();
@@ -107,8 +108,30 @@ export class WorkspaceCRDT {
   private readonly docs = new Map<string, DocumentState>();
 
   constructor(replicaId: string) {
-    this.replicaId = replicaId;
+    this.localReplicaId = replicaId;
     this.clock = new HlcClock(replicaId);
+  }
+
+  get replicaId(): string {
+    return this.localReplicaId;
+  }
+
+  /** The last seq used by this replica; 0 before its first op. */
+  get lastSeq(): number {
+    return this.seq;
+  }
+
+  /** Makes later local ops use another id. `lastSeq` is the last seq already used with it. */
+  switchReplica(replicaId: string, lastSeq = 0): void {
+    this.localReplicaId = replicaId;
+    this.seq = lastSeq;
+    this.clock = new HlcClock(replicaId, this.clock.current());
+  }
+
+  /** True when exactly the ops 1 to `lastSeq` of the replica are here or were counted as seen. */
+  hasAllOpsOf(replicaId: string, lastSeq: number): boolean {
+    const hasLaterOps = (this.seenSeqByReplica.get(replicaId)?.size ?? 0) > 0;
+    return (this.versionVector[replicaId] ?? 0) === lastSeq && !hasLaterOps;
   }
 
   private getOrCreateDoc(docId: string): DocumentState {
@@ -162,6 +185,7 @@ export class WorkspaceCRDT {
 
   private advanceVersionVector(replicaId: string, seq: number): void {
     const current = this.versionVector[replicaId] ?? 0;
+    if (seq <= current) return;
     let seen = this.seenSeqByReplica.get(replicaId);
     if (!seen) {
       seen = new Set<number>();
@@ -175,6 +199,17 @@ export class WorkspaceCRDT {
       seen.delete(next);
     }
     this.versionVector[replicaId] = next;
+  }
+
+  /** Counts ops as seen that no longer exist because newer ones made them ineffective. */
+  skipSeqs(ranges: SeqRanges): void {
+    for (const [replicaId, list] of Object.entries(ranges)) {
+      for (const [from, to] of list) {
+        for (let seq = Math.max(from, (this.versionVector[replicaId] ?? 0) + 1); seq <= to; seq++) {
+          this.advanceVersionVector(replicaId, seq);
+        }
+      }
+    }
   }
 
   applyOp(op: CrdtOp): boolean {
@@ -519,10 +554,11 @@ export class WorkspaceCRDT {
 
   // --- Cursor Anchor Helpers ---
 
-  getTextAnchorAt(docId: string, visibleIndex: number): RgaId | null {
+  /** Offsets here are UTF-16 units, like `DocumentView.text` and DOM selections. */
+  getTextAnchorAt(docId: string, offset: number): RgaId | null {
     const doc = this.docs.get(docId);
     if (!doc) return null;
-    return doc.text.anchorAt(visibleIndex);
+    return doc.text.anchorAt(offset);
   }
 
   resolveTextAnchor(docId: string, anchor: RgaId | null): number {
@@ -621,8 +657,17 @@ export class WorkspaceCRDT {
     return this.opLog.slice();
   }
 
-  getOpsSince(targetVV: VersionVector): CrdtOp[] {
-    return computeMissingOps(this.opLog, targetVV);
+  getOpsSince(targetVV: VersionVector, known?: SeqRangeSet): CrdtOp[] {
+    return computeMissingOps(this.opLog, targetVV, known);
+  }
+
+  /** Seqs that are here or were counted as seen although the version vector does not cover them. */
+  getSeqsBeyondVersionVector(): SeqRanges {
+    const seqs = new SeqRangeSet();
+    for (const [replicaId, seen] of this.seenSeqByReplica) {
+      for (const seq of Array.from(seen).sort((a, b) => a - b)) seqs.add(replicaId, seq);
+    }
+    return seqs.since();
   }
 
   getHlc(): HlcTimestamp {
@@ -670,13 +715,16 @@ export class WorkspaceCRDT {
   }
 }
 
+/** Author of the starter document. */
+export const SEED_REPLICA_ID = 'seed';
+
 /**
  * Deterministic starter document generated with a fixed `seed` replica ID
  * and fixed HLC timestamps so offline clients start with useful content and
  * deduplicate identically when they later sync with each other or the server.
  */
 export function createSeedOps(): CrdtOp[] {
-  const replicaId = 'seed';
+  const replicaId = SEED_REPLICA_ID;
   const baseWall = 1735689600000; // Fixed deterministic epoch
   let seq = 0;
   const ops: CrdtOp[] = [];

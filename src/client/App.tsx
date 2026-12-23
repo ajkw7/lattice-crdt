@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { IndexedDBStorageAdapter } from './storage/indexeddb.js';
 import { MemoryStorageAdapter, type StorageAdapter } from './storage/adapter.js';
 import { SyncEngine } from './sync/sync-engine.js';
+import { createReplicaId } from './replica-id.js';
 import { TopBar } from './components/TopBar.js';
 import { Sidebar } from './components/Sidebar.js';
 import { DocumentEditor } from './components/DocumentEditor.js';
@@ -17,32 +18,23 @@ function pickColor(replicaId: string): string {
   return PEER_COLORS[hash % PEER_COLORS.length];
 }
 
-function getOrCreateTabReplicaId(peerParam: string | null, roomId: string): string {
-  if (peerParam) {
-    return `${roomId}-${peerParam}`;
-  }
-  try {
-    const key = `lattice_replica_${roomId}`;
-    const existing = window.localStorage.getItem(key);
-    if (existing) return existing;
-    const generated = `peer-${Math.random().toString(36).slice(2, 7)}`;
-    window.localStorage.setItem(key, generated);
-    return generated;
-  } catch {
-    return `peer-${Math.random().toString(36).slice(2, 7)}`;
-  }
+
+/** The room token travels in the fragment, which browsers never send to a server or as a referrer. */
+function readRoomToken(): string | null {
+  return new URLSearchParams(window.location.hash.slice(1)).get('token');
 }
 
 function buildWsUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
+  const token = readRoomToken();
+  const query = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${protocol}//${window.location.host}/ws${query}`;
 }
 
+const storageAvailable = typeof indexedDB !== 'undefined';
+
 function createStorageAdapter(): StorageAdapter {
-  if (typeof indexedDB !== 'undefined') {
-    return new IndexedDBStorageAdapter();
-  }
-  return new MemoryStorageAdapter();
+  return storageAvailable ? new IndexedDBStorageAdapter() : new MemoryStorageAdapter();
 }
 
 export function App() {
@@ -51,7 +43,7 @@ export function App() {
     const roomId = params.get('room')?.trim() || 'workspace-main';
     const peerParam = params.get('peer')?.trim() || null;
     const isEmbed = params.get('embed') === '1';
-    const replicaId = getOrCreateTabReplicaId(peerParam, roomId);
+    const replicaId = createReplicaId(peerParam ?? undefined);
     const namespace = peerParam ? `${roomId}::${peerParam}` : `${roomId}::default`;
 
     const displayName =
@@ -97,10 +89,36 @@ export function App() {
     };
   }, [engine]);
 
+  useEffect(() => {
+    // A persisted page may come back from the back/forward cache, so it keeps its id.
+    const release = (ev: PageTransitionEvent) => {
+      if (!ev.persisted) engine.releaseReplicaId().catch(() => undefined);
+    };
+    window.addEventListener('pagehide', release);
+    return () => window.removeEventListener('pagehide', release);
+  }, [engine]);
+
   const snapshot = useSyncExternalStore(
     (cb) => engine.subscribe(cb),
     () => engine.getSnapshot()
   );
+
+  // Correcting the token in the address bar only changes the fragment, which does not reload the page.
+  const unauthorized = snapshot.syncStatus === 'unauthorized';
+  useEffect(() => {
+    if (!unauthorized) return;
+    const reload = () => window.location.reload();
+    window.addEventListener('hashchange', reload);
+    return () => window.removeEventListener('hashchange', reload);
+  }, [unauthorized]);
+
+  const wouldLoseEdits = snapshot.unsavedCount > 0 || (!storageAvailable && snapshot.outboxCount > 0);
+  useEffect(() => {
+    if (!wouldLoseEdits) return;
+    const warn = (ev: BeforeUnloadEvent) => ev.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [wouldLoseEdits]);
 
   const [splitDemo, setSplitDemo] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -117,17 +135,25 @@ export function App() {
   };
 
   const handleResetLocal = async () => {
-    await engine.resetLocalState();
+    try {
+      await engine.resetLocalState();
+    } catch (err) {
+      window.alert(`Local data could not be cleared: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
     window.location.reload();
   };
 
-  const embedUrlA = `/?room=${encodeURIComponent(config.roomId)}&peer=peer-a&embed=1`;
-  const embedUrlB = `/?room=${encodeURIComponent(config.roomId)}&peer=peer-b&embed=1`;
+  const token = readRoomToken();
+  const embedHash = token ? `#token=${encodeURIComponent(token)}` : '';
+  const embedUrlA = `/?room=${encodeURIComponent(config.roomId)}&peer=peer-a&embed=1${embedHash}`;
+  const embedUrlB = `/?room=${encodeURIComponent(config.roomId)}&peer=peer-b&embed=1${embedHash}`;
 
   return (
     <div className="app-shell">
       <TopBar
         snapshot={snapshot}
+        storageAvailable={storageAvailable}
         isEmbed={config.isEmbed}
         splitDemo={splitDemo}
         inspectorOpen={inspectorOpen}
