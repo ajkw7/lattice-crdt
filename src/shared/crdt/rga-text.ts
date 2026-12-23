@@ -237,18 +237,25 @@ export class RgaText {
   }
 
   /**
-   * Returns the RgaId immediately before `visibleIndex` (or null for index 0).
+   * Returns the RgaId of the character that ends at or before `offset` (null at the start).
+   *
+   * Nodes hold one code point each, while `toString()`, the DOM and all offsets taken or
+   * returned here count UTF-16 units. This method and `resolveAnchor` do that conversion.
    */
-  anchorAt(visibleIndex: number): RgaId | null {
+  anchorAt(offset: number): RgaId | null {
     this.rebuildCache();
-    if (visibleIndex <= 0) return null;
-    const clamped = Math.min(visibleIndex, this.cachedVisibleNodes.length);
-    const node = this.cachedVisibleNodes[clamped - 1];
-    return node ? { ...node.id } : null;
+    let end = 0;
+    let before: RgaNode | null = null;
+    for (const node of this.cachedVisibleNodes) {
+      end += node.value.length;
+      if (end > offset) break;
+      before = node;
+    }
+    return before ? { ...before.id } : null;
   }
 
   /**
-   * Maps an RgaId anchor back to its current visible cursor offset.
+   * Maps an RgaId anchor back to its current cursor offset in `toString()`, in UTF-16 units.
    * If the anchor node itself was deleted, walks backward in full DFS order
    * to find the nearest surviving visible predecessor.
    */
@@ -257,14 +264,14 @@ export class RgaText {
     this.rebuildCache();
 
     const targetKey = rgaIdKey(anchor);
-    let visibleCountBeforeOrAt = 0;
+    let offset = 0;
     for (let i = 0; i < this.cachedAllNodes.length; i++) {
       const node = this.cachedAllNodes[i];
       if (!node.deleted) {
-        visibleCountBeforeOrAt += 1;
+        offset += node.value.length;
       }
       if (rgaIdKey(node.id) === targetKey) {
-        return visibleCountBeforeOrAt;
+        return offset;
       }
     }
     return 0;
