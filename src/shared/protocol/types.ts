@@ -106,6 +106,8 @@ export type ServerWsMessage =
        * Clients need not send these ops; older ones ignore this field and send them again.
        */
       knownSeqs?: SeqRanges;
+      /** Largest op the server stores, as UTF-8 bytes of its JSON. Servers without a limit of their own omit it. */
+      maxOpBytes?: number;
       peers: PresenceState[];
     }
   | {

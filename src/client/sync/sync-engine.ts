@@ -63,9 +63,18 @@ export interface SyncEngineOptions {
 }
 
 const MAX_EVENT_LOG = 100;
-/** Limits for one sync:ops message; a single larger op is sent on its own, in parts. */
+/**
+ * Limits for one sync:ops message; a single larger op is sent on its own, in parts. The Cloudflare
+ * Worker accepts messages of 256 KiB, which leaves 16 KiB for what surrounds the ops.
+ */
 const MAX_BATCH_OPS = 500;
-const MAX_BATCH_CHARS = 1_000_000;
+const MAX_BATCH_BYTES = 240 * 1024;
+/**
+ * Pause after sending, per message sent. The Worker accepts 60 messages in 10 seconds. The parts
+ * of one large op may come as a burst, so their pause is capped.
+ */
+const SEND_PAUSE_MS = 200;
+const MAX_SEND_PAUSE_MS = 3000;
 const DEFAULT_RETRY_DELAY_MS = 5000;
 const DEFAULT_COMPACT_AFTER = 5000;
 const ACCESS_CHECK_TIMEOUT_MS = 5000;
@@ -78,6 +87,34 @@ async function isAccessDenied(wsUrl: string): Promise<boolean> {
   const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(ACCESS_CHECK_TIMEOUT_MS) });
   return res.status === 401;
 }
+
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+/** Cuts JSON text into pieces that each take at most `maxBytes` as a string inside a JSON message. */
+export function splitJsonText(text: string, maxBytes: number): string[] {
+  const pieces: string[] = [];
+  let start = 0;
+  let bytes = 0;
+  for (let i = 0; i < text.length; ) {
+    const code = text.codePointAt(i)!;
+    const units = code > 0xffff ? 2 : 1;
+    const isEscaped = code === 0x22 || code === 0x5c;
+    const size = code < 0x80 ? (isEscaped ? 2 : 1) : code < 0x800 ? 2 : units + 2;
+    if (bytes + size > maxBytes) {
+      pieces.push(text.slice(start, i));
+      start = i;
+      bytes = 0;
+    }
+    bytes += size;
+    i += units;
+  }
+  pieces.push(text.slice(start));
+  return pieces;
+}
+
+type LocalPresence = Omit<PresenceState, 'replicaId' | 'displayName' | 'color' | 'lastSeen'>;
 
 export class SyncEngine {
   readonly crdt: WorkspaceCRDT;
@@ -115,6 +152,11 @@ export class SyncEngine {
   private readonly inFlightOpIds = new Set<string>();
   private readonly retryDelayMs: number;
   private resendTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Runs while nothing may be sent; edits and cursor moves made meanwhile go out together after it. */
+  private sendTimer: ReturnType<typeof setTimeout> | null = null;
+  private waitingPresence: LocalPresence | null = null;
+  /** Largest op the server stores, if it announced one. */
+  private maxOpBytes = Infinity;
   private readonly unsavedOps = new Map<string, CrdtOp>();
   private readonly unsavedOutbox = new Map<string, CrdtOp>();
   private storageError: string | null = null;
@@ -229,6 +271,9 @@ export class SyncEngine {
 
   /** Lets a later tab continue with this tab's id. Only for a page that will never run again. */
   async releaseReplicaId(): Promise<void> {
+    // The last edits may be waiting for the pause to end, which this page will not live to see.
+    this.clearSendTimer();
+    this.flushOutbox();
     const { replicaId, lastSeq } = this.crdt;
     if (lastSeq > 0) await this.storage.freeReplicaId(this.namespace, { replicaId, lastSeq });
   }
@@ -239,6 +284,8 @@ export class SyncEngine {
     this.welcomed = false;
     this.transport.stop();
     this.clearInFlight();
+    this.clearSendTimer();
+    this.waitingPresence = null;
     this.clearStorageTimer();
     if (this.channel) {
       this.channel.close();
@@ -484,14 +531,15 @@ export class SyncEngine {
   private handleTransportOpen(): void {
     this.welcomed = false;
     const knownSeqs = this.crdt.getSeqsBeyondVersionVector();
+    const versionVector = this.crdt.getVersionVector();
     // Without the list the server sends more than needed, which is better than a message it refuses.
-    const sendsKnownSeqs = JSON.stringify(knownSeqs).length <= MAX_BATCH_CHARS;
-    this.logEvent('send', `sync:hello (VV keys: ${Object.keys(this.crdt.getVersionVector()).length})`);
+    const sendsKnownSeqs = utf8Length(JSON.stringify([versionVector, knownSeqs])) <= MAX_BATCH_BYTES;
+    this.logEvent('send', `sync:hello (VV keys: ${Object.keys(versionVector).length})`);
     this.transport.send({
       type: 'sync:hello',
       roomId: this.roomId,
       replicaId: this.profile.replicaId,
-      versionVector: this.crdt.getVersionVector(),
+      versionVector,
       profile: { ...this.profile },
       acceptsRuns: true,
       ...(sendsKnownSeqs ? { knownSeqs } : {})
@@ -501,6 +549,8 @@ export class SyncEngine {
   private handleTransportClose(): void {
     this.welcomed = false;
     this.clearInFlight();
+    this.clearSendTimer();
+    this.waitingPresence = null;
     this.peersMap.clear();
     this.emit();
   }
@@ -517,6 +567,7 @@ export class SyncEngine {
         }
         this.welcomed = true;
         this.serverVersionVector = { ...msg.serverVersionVector };
+        this.maxOpBytes = msg.maxOpBytes ?? Infinity;
         this.serverKnownSeqs = new SeqRangeSet();
         if (isSeqRanges(msg.knownSeqs)) this.serverKnownSeqs.addAll(msg.knownSeqs);
         this.peersMap.clear();
@@ -649,57 +700,84 @@ export class SyncEngine {
     }
   }
 
+  private clearSendTimer(): void {
+    if (this.sendTimer) {
+      clearTimeout(this.sendTimer);
+      this.sendTimer = null;
+    }
+  }
+
+  /** Sends what is waiting, unless the pause after the last messages is still running. */
+  flushOutbox(): void {
+    if (this.sendTimer || !this.transport.isOpen()) return;
+    // Ops go first, because the cursor may be next to a character that was just typed.
+    let messages = this.sendNextBatch();
+    if (this.waitingPresence && this.sendPresence(this.waitingPresence)) messages += 1;
+    this.waitingPresence = null;
+    if (messages === 0) return;
+    this.sendTimer = setTimeout(() => {
+      this.sendTimer = null;
+      this.flushOutbox();
+      this.emit();
+    }, Math.min(messages * SEND_PAUSE_MS, MAX_SEND_PAUSE_MS));
+  }
+
   /**
    * Sends the next batch of waiting ops; its acknowledgement triggers the one after it.
    * Version vectors only record the highest seq per replica, so ops must reach the server in
    * order and without gaps, or peers that reconnect in between would never receive them.
+   * Returns the number of messages sent.
    */
-  flushOutbox(): void {
-    if (!this.transport.isOpen() || this.inFlightOpIds.size > 0) return;
+  private sendNextBatch(): number {
+    if (this.inFlightOpIds.size > 0) return 0;
     const waiting = Array.from(this.outboxMap.values())
       .filter((op) => !this.rejectedOpIds.has(op.opId))
       .sort((a, b) => compareHlc(a.hlc, b.hlc));
 
     const ops: CrdtOp[] = [];
-    let chars = 0;
+    let bytes = 0;
     for (const op of waiting) {
-      const size = JSON.stringify(op).length;
-      if (size > MAX_OP_CHARS) {
+      const text = JSON.stringify(op);
+      const size = utf8Length(text);
+      if (text.length > MAX_OP_CHARS || size > this.maxOpBytes) {
         this.rejectedOpIds.add(op.opId);
         this.logEvent('system', `Op ${op.opId} is too large to sync`);
         continue;
       }
-      chars += size;
-      if (ops.length > 0 && (ops.length === MAX_BATCH_OPS || chars > MAX_BATCH_CHARS)) break;
+      // One more byte for the comma.
+      if (ops.length > 0 && (ops.length === MAX_BATCH_OPS || bytes + size + 1 > MAX_BATCH_BYTES)) break;
+      bytes += size + 1;
       ops.push(op);
+      if (bytes > MAX_BATCH_BYTES) break;
     }
-    if (ops.length === 0) return;
+    if (ops.length === 0) return 0;
 
-    const sent =
-      chars > MAX_BATCH_CHARS && ops.length === 1
+    const messages =
+      bytes > MAX_BATCH_BYTES
         ? this.sendInParts(ops[0])
-        : this.transport.send({ type: 'sync:ops', roomId: this.roomId, ops });
-    if (sent) {
+        : Number(this.transport.send({ type: 'sync:ops', roomId: this.roomId, ops }));
+    if (messages > 0) {
       for (const op of ops) this.inFlightOpIds.add(op.opId);
       this.logEvent('send', `Flushed ${ops.length} queued op(s) to server`);
     }
+    return messages;
   }
 
   /**
    * Sends one op as several messages that each fit the server's payload limit. The server
    * stores and acknowledges the op only once it is complete; after a disconnect halfway
-   * through it drops the parts, and the op is sent again from the start.
+   * through it drops the parts, and the op is sent again from the start. Returns the number of
+   * messages, or 0 if the connection was lost.
    */
-  private sendInParts(op: CrdtOp): boolean {
-    const text = JSON.stringify(op);
-    const total = Math.ceil(text.length / MAX_BATCH_CHARS);
-    for (let index = 0; index < total; index++) {
-      const data = text.slice(index * MAX_BATCH_CHARS, (index + 1) * MAX_BATCH_CHARS);
+  private sendInParts(op: CrdtOp): number {
+    const parts = splitJsonText(JSON.stringify(op), MAX_BATCH_BYTES);
+    const total = parts.length;
+    for (const [index, data] of parts.entries()) {
       if (!this.transport.send({ type: 'sync:ops-part', roomId: this.roomId, opId: op.opId, index, total, data })) {
-        return false;
+        return 0;
       }
     }
-    return true;
+    return total;
   }
 
   private commitLocalOps(ops: readonly CrdtOp[]): void {
@@ -743,9 +821,15 @@ export class SyncEngine {
     this.emit();
   }
 
-  updatePresence(partial: Omit<PresenceState, 'replicaId' | 'displayName' | 'color' | 'lastSeen'>): void {
+  /** Only the newest update is sent when several are made during a pause. */
+  updatePresence(partial: LocalPresence): void {
     if (!this.transport.isOpen()) return;
-    this.transport.send({
+    this.waitingPresence = partial;
+    this.flushOutbox();
+  }
+
+  private sendPresence(partial: LocalPresence): boolean {
+    return this.transport.send({
       type: 'presence:update',
       roomId: this.roomId,
       presence: {

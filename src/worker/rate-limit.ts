@@ -4,12 +4,19 @@ export const MAX_RATE_LIMIT_STRIKES = 3;
 
 export interface RateLimitResult {
   allowed: boolean;
+  /** Refused messages within the current window. */
   strikes: number;
 }
 
 interface BucketEntry {
   timestamps: number[];
-  strikes: number;
+  strikes: number[];
+}
+
+function dropExpired(times: number[], cutoff: number): void {
+  while (times.length > 0 && times[0] <= cutoff) {
+    times.shift();
+  }
 }
 
 /**
@@ -29,22 +36,21 @@ export class RateLimiter {
   check(socket: object, now: number = Date.now()): RateLimitResult {
     let entry = this.entries.get(socket);
     if (!entry) {
-      entry = { timestamps: [], strikes: 0 };
+      entry = { timestamps: [], strikes: [] };
       this.entries.set(socket, entry);
     }
 
     const cutoff = now - this.windowMs;
-    while (entry.timestamps.length > 0 && entry.timestamps[0] <= cutoff) {
-      entry.timestamps.shift();
-    }
+    dropExpired(entry.timestamps, cutoff);
+    dropExpired(entry.strikes, cutoff);
 
     if (entry.timestamps.length >= this.maxMsgs) {
-      entry.strikes += 1;
-      return { allowed: false, strikes: entry.strikes };
+      entry.strikes.push(now);
+      return { allowed: false, strikes: entry.strikes.length };
     }
 
     entry.timestamps.push(now);
-    return { allowed: true, strikes: entry.strikes };
+    return { allowed: true, strikes: entry.strikes.length };
   }
 
   remove(socket: object): void {

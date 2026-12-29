@@ -28,7 +28,8 @@ WebSocket connections from browsers are accepted from the server's own origin an
 - A client that connects gets text typed or deleted in a row as one entry instead of one per character. Older clients and servers keep using one entry per character.
 - If a server loses its data, the browsers that connect fill the room again from their stored logs. Edits that compaction dropped stay missing, so both sides then tell each other which later edits they already have. With an older client or server, those edits are sent again on every connect, which is harmless.
 - A new tab continues with the replica ID of a tab that was closed normally. A crashed tab's ID is not used again. If a browser profile was copied or restored from a backup, edits made in it before it reaches the server may be refused; they stay on that device and are reported in the top bar.
-- A single edit, such as a very long title, may be up to 32 Mi characters as JSON. Edits over 1M characters are sent in parts, which needs client and server from the same version. Larger edits stay on the device and are reported in the top bar.
+- A single edit, such as a very long title, may be up to 32 Mi characters as JSON. Edits over 240 KiB are sent in parts, which servers of older versions may not support. The Cloudflare Worker stores edits of up to 2 MB. Larger edits stay on the device and are reported in the top bar.
+- Edits and cursor moves made within a fraction of a second are sent together, so a client sends about five messages per second at most while typing.
 - If the browser's local database does not open within 5 seconds, the app runs from memory, warns that edits are not being saved on this device, and keeps trying.
 - `npm run build` writes the list of built files into `sw.js`, so the app loads offline after one visit.
 
@@ -59,8 +60,10 @@ Built-in Free-plan safety limits in `RoomDurableObject`:
 
 - Max 32 concurrent WebSocket clients per room (`429` when full).
 - Max 256 KiB per WebSocket message.
-- Max 60 messages per 10 seconds per socket (`RATE_LIMITED`; closes on repeated abuse).
-- Max 20,000 stored ops per room (with automatic compaction).
+- Max 60 messages per 10 seconds per socket (`RATE_LIMITED`; closes after three refused messages within 10 seconds).
+- Max 120 cursor updates per 10 seconds per socket, counted separately. More are dropped; a flood closes the socket.
+- Max 2 MB per edit. Larger ones are refused and reported in the top bar.
+- Max 20,000 stored ops per room (with automatic compaction). A full room accepts edits again only if compaction frees at least 500 ops.
 
 ## Testing
 

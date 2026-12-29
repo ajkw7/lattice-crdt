@@ -150,6 +150,16 @@ export function DocumentEditor({ doc, engine, peers, lastRemoteEditAt }: Documen
     }
   }, [doc.text, doc.id, engine, lastRemoteEditAt]);
 
+  // The editor stays mounted when another document is opened; its cursor and timer belong to this one.
+  useLayoutEffect(
+    () => () => {
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+      anchorsRef.current = null;
+    },
+    [doc.id]
+  );
+
   const publishCursor = (isTyping: boolean) => {
     const textarea = textareaRef.current;
     if (!textarea) return;

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createReplicaId } from '../src/client/replica-id.js';
 import { MemoryStorageAdapter, type StorageAdapter } from '../src/client/storage/adapter.js';
 import { IndexedDBStorageAdapter } from '../src/client/storage/indexeddb.js';
-import { SyncEngine } from '../src/client/sync/sync-engine.js';
+import { splitJsonText, SyncEngine } from '../src/client/sync/sync-engine.js';
 import type { WebSocketLike } from '../src/client/sync/ws-transport.js';
 import { createSyncServer, type SyncServerInstance } from '../src/server/sync-server.js';
 import { MAX_OP_CHARS, type ClientWsMessage, type CrdtOp } from '../src/shared/protocol/types.js';
@@ -292,7 +292,7 @@ describe('SyncEngine against a real server', () => {
   it('sends a large outbox once, in order, in bounded batches', async () => {
     const storage = new MemoryStorageAdapter();
     const ops = Array.from({ length: 1200 }, (_, i) => titleOp('old', i + 1, `t${i}`));
-    ops.push(titleOp('old', 1201, 'x'.repeat(900_000)), titleOp('old', 1202, 'y'.repeat(900_000)));
+    ops.push(titleOp('old', 1201, 'x'.repeat(150_000)), titleOp('old', 1202, 'y'.repeat(150_000)));
     // IndexedDB returns records in key order, where old:10 comes before old:2.
     await storage.saveOutboxOps('ns', [...ops].sort((a, b) => (a.opId < b.opId ? -1 : 1)));
 
@@ -347,6 +347,51 @@ describe('SyncEngine against a real server', () => {
     await expect.poll(() => engine.getSnapshot().outboxCount, { timeout: 5000 }).toBe(1);
     expect(engine.getSnapshot()).toMatchObject({ rejectedCount: 1, syncStatus: 'synced' });
   }, 15_000);
+
+  it('cuts text into parts by their size in bytes inside a message, and never within a character', () => {
+    const text = JSON.stringify('a"\\\u00e9\u20ac\u{1f600}\n'.repeat(500));
+    for (const maxBytes of [6, 7, 50, 1000]) {
+      const parts = splitJsonText(text, maxBytes);
+      expect(parts.join('')).toBe(text);
+      // Without the quotes around the string. A lone half of a pair would take six bytes.
+      expect(Math.max(...parts.map((part) => Buffer.byteLength(JSON.stringify(part)) - 2))).toBeLessThanOrEqual(maxBytes);
+    }
+    expect(splitJsonText(text, 1_000_000)).toEqual([text]);
+  });
+
+  it('merges cursor moves and edits made in quick succession, and sends the newest cursor', async () => {
+    const reader = createEngine();
+    await reader.init();
+    const engine = createEngine();
+    await engine.init();
+    await expect.poll(() => engine.getSnapshot().syncStatus).toBe('synced');
+    const docId = engine.createDocument('Doc');
+    sent = [];
+    for (let i = 1; i <= 50; i++) {
+      engine.updateDocumentText(docId, 'a'.repeat(i));
+      engine.updatePresence({
+        activeDocId: docId, cursorAnchor: null, selectionEndAnchor: null, cursorIndex: i, isTyping: true
+      });
+    }
+    await expect.poll(() => engine.getSnapshot().outboxCount).toBe(0);
+    await expect
+      .poll(() => reader.getSnapshot().peers.find((p) => p.replicaId === engine.crdt.replicaId)?.cursorIndex)
+      .toBe(50);
+    expect(sent.length).toBeLessThanOrEqual(4);
+  });
+
+  it('sends edits that wait for the pause when the page is closed', async () => {
+    const engine = createEngine();
+    await engine.init();
+    await expect.poll(() => engine.getSnapshot().syncStatus).toBe('synced');
+    const docId = engine.createDocument('Doc');
+    // The server answers long before the pause is over.
+    await expect.poll(() => engine.getSnapshot().outboxCount, { interval: 5 }).toBe(0);
+    engine.setDocumentTitle(docId, 'last words');
+    const last = `${engine.crdt.replicaId}:${engine.crdt.lastSeq}`;
+    void engine.releaseReplicaId();
+    expect(sentOpBatches().flat()).toContain(last);
+  });
 
   it('does not send edits again while they wait for an acknowledgement', async () => {
     const engine = createEngine();

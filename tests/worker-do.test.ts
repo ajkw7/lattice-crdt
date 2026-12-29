@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryStorageAdapter } from '../src/client/storage/adapter.js';
+import { SyncEngine } from '../src/client/sync/sync-engine.js';
+import type { WebSocketLike } from '../src/client/sync/ws-transport.js';
 import type { CrdtOp, ServerWsMessage } from '../src/shared/protocol/types.js';
 import type {
   CfWebSocket,
@@ -9,12 +12,16 @@ import type {
   WorkerEnv
 } from '../src/worker/cf-types.js';
 import worker from '../src/worker/index.js';
-import { MAX_MSGS_PER_WINDOW } from '../src/worker/rate-limit.js';
+import { MAX_MSGS_PER_WINDOW, WINDOW_MS } from '../src/worker/rate-limit.js';
 import {
   AUTO_PING_REQUEST,
   AUTO_PING_RESPONSE,
+  MAX_DROPPED_PRESENCE,
+  MAX_PRESENCE_PER_WINDOW,
   MAX_ROOM_CLIENTS,
+  MAX_ROOM_OPS,
   MAX_WORKER_MESSAGE_BYTES,
+  MAX_WORKER_OP_BYTES,
   RoomDurableObject
 } from '../src/worker/room-do.js';
 
@@ -92,6 +99,7 @@ interface StoredOpRow {
 class MockSqlStorage implements SqlStorage {
   ops = new Map<string, StoredOpRow>();
   meta = new Map<string, string>();
+  opInserts = 0;
 
   exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlStorageCursor<T> {
     const q = query.trim().replace(/\s+/g, ' ').toUpperCase();
@@ -113,6 +121,7 @@ class MockSqlStorage implements SqlStorage {
         .map((row) => ({ seq_order: row.seq_order, payload: row.payload }));
       return new MockCursor<T>(sorted as T[]);
     }
+    if (q.startsWith('INSERT') && q.includes('INTO OPS')) this.opInserts += 1;
     if (q.startsWith('INSERT OR IGNORE INTO OPS')) {
       const opId = String(bindings[0]);
       if (!this.ops.has(opId)) {
@@ -183,6 +192,18 @@ function makeDocAddOp(replicaId: string, seq: number, docId: string): CrdtOp {
   };
 }
 
+function makeTitleOp(replicaId: string, seq: number, title: string): CrdtOp {
+  return {
+    opId: `${replicaId}:${seq}`,
+    replicaId,
+    seq,
+    hlc: { wallTime: 1000 + seq, counter: 0, nodeId: replicaId },
+    type: 'doc:set-title',
+    docId: 'doc-1',
+    title
+  };
+}
+
 function makeUpgradeRequest(room: string, replica: string): Request {
   return new Request(`https://example.workers.dev/ws?room=${encodeURIComponent(room)}&replica=${encodeURIComponent(replica)}`, {
     headers: { Upgrade: 'websocket' }
@@ -237,6 +258,7 @@ describe('RoomDurableObject & Cloudflare Worker', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     (globalThis as Record<string, unknown>).WebSocketPair = originalGlobals.WebSocketPair;
     (globalThis as Record<string, unknown>).WebSocketRequestResponsePair = originalGlobals.WebSocketRequestResponsePair;
     globalThis.Response = originalGlobals.Response;
@@ -434,6 +456,233 @@ describe('RoomDurableObject & Cloudflare Worker', () => {
     const errors = ws.parsedSent().filter((m) => m.type === 'error' && m.code === 'RATE_LIMITED');
     expect(errors.length).toBeGreaterThanOrEqual(1);
     expect(ws.closedWith?.code).toBe(1008);
+  });
+
+  it('forgets refused messages once the window has passed', async () => {
+    vi.useFakeTimers();
+    const roomDo = new RoomDurableObject(new MockDurableObjectState(), makeEnv());
+    const ws = await connectSocket(roomDo, 'room-rl', 'rep-busy');
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < MAX_MSGS_PER_WINDOW + 2; i++) {
+        await roomDo.webSocketMessage(ws, JSON.stringify({ type: 'ping' }));
+      }
+      expect(ws.closedWith).toBeNull();
+      vi.advanceTimersByTime(WINDOW_MS);
+    }
+  });
+
+  const cursorUpdate = JSON.stringify({ type: 'presence:update', roomId: 'r', presence: { isTyping: true } });
+
+  it('keeps a client connected that sends two cursor updates with every typed character', async () => {
+    vi.useFakeTimers();
+    const roomDo = new RoomDurableObject(new MockDurableObjectState(), makeEnv());
+    const ws = await connectSocket(roomDo, 'room-old', 'rep-old');
+    for (let seq = 1; seq <= 150; seq++) {
+      const ops = [makeDocAddOp('rep-old', seq, `doc-${seq}`)];
+      await roomDo.webSocketMessage(ws, JSON.stringify({ type: 'sync:ops', roomId: 'room-old', ops }));
+      await roomDo.webSocketMessage(ws, cursorUpdate);
+      await roomDo.webSocketMessage(ws, cursorUpdate);
+      vi.advanceTimersByTime(200);
+    }
+    expect(ws.closedWith).toBeNull();
+    const types = ws.parsedSent().map((m) => m.type);
+    expect(types).not.toContain('error');
+    expect(types.filter((type) => type === 'sync:ack')).toHaveLength(150);
+  });
+
+  it('stops passing on a flood of cursor updates and closes the socket', async () => {
+    const roomDo = new RoomDurableObject(new MockDurableObjectState(), makeEnv());
+    const ws = await connectSocket(roomDo, 'room-flood', 'rep-a');
+    const peer = await connectSocket(roomDo, 'room-flood', 'rep-b');
+    for (let i = 0; i < MAX_PRESENCE_PER_WINDOW + MAX_DROPPED_PRESENCE - 1; i++) {
+      await roomDo.webSocketMessage(ws, cursorUpdate);
+    }
+    expect(peer.sent).toHaveLength(MAX_PRESENCE_PER_WINDOW);
+    expect(ws.closedWith).toBeNull();
+    await roomDo.webSocketMessage(ws, cursorUpdate);
+    expect(ws.closedWith?.code).toBe(1008);
+  });
+
+  /** Sends ops in full batches, a second apart so that they stay within the rate limit. */
+  async function sendOps(roomDo: RoomDurableObject, ws: MockWebSocket, ops: CrdtOp[]): Promise<ServerWsMessage[]> {
+    ws.sent = [];
+    for (let i = 0; i < ops.length; i += 500) {
+      await roomDo.webSocketMessage(ws, JSON.stringify({ type: 'sync:ops', roomId: 'r', ops: ops.slice(i, i + 500) }));
+      vi.advanceTimersByTime(1000);
+    }
+    return ws.parsedSent();
+  }
+
+  it('does not rewrite a compacted room after every hibernation', async () => {
+    vi.useFakeTimers();
+    const sql = new MockSqlStorage();
+    let seq = 0;
+    const adds = (count: number) => Array.from({ length: count }, () => makeDocAddOp('rep-a', ++seq, `doc-${seq}`));
+    const wake = async () => {
+      const roomDo = new RoomDurableObject(new MockDurableObjectState(sql), makeEnv());
+      return { roomDo, ws: await connectSocket(roomDo, 'room-hib', 'rep-a') };
+    };
+    const first = await wake();
+    await sendOps(first.roomDo, first.ws, adds(6000));
+
+    for (let i = 0; i < 3; i++) {
+      const { roomDo, ws } = await wake();
+      sql.opInserts = 0;
+      await sendOps(roomDo, ws, adds(1));
+      expect(sql.opInserts).toBe(1);
+    }
+
+    // A room of an older version has no count. It is compacted once more, which stores one.
+    sql.meta.delete('kept');
+    const old = await wake();
+    expect(await sendOps(old.roomDo, old.ws, adds(1))).toMatchObject([{ type: 'sync:ack' }]);
+    expect(sql.meta.get('kept')).toBe(String(seq));
+    const next = await wake();
+    sql.opInserts = 0;
+    await sendOps(next.roomDo, next.ws, adds(1));
+    expect(sql.opInserts).toBe(1);
+    expect(sql.ops.size).toBe(seq);
+  });
+
+  it('compacts a full room when that frees space, and only then', async () => {
+    vi.useFakeTimers();
+    const sql = new MockSqlStorage();
+    const roomDo = new RoomDurableObject(new MockDurableObjectState(sql), makeEnv());
+    const ws = await connectSocket(roomDo, 'room-full', 'rep-a');
+    let seq = 0;
+    const adds = (count: number) => Array.from({ length: count }, () => makeDocAddOp('rep-a', ++seq, `doc-${seq}`));
+    const titles = (count: number) => Array.from({ length: count }, () => makeTitleOp('rep-a', ++seq, `t${seq}`));
+    await sendOps(roomDo, ws, adds(15_000));
+    await sendOps(roomDo, ws, titles(5000));
+    expect(sql.ops.size).toBe(MAX_ROOM_OPS);
+
+    const last = titles(1);
+    expect(await sendOps(roomDo, ws, last)).toMatchObject([{ type: 'sync:ack', opIds: [last[0].opId] }]);
+    expect(sql.ops.size).toBe(15_002);
+
+    await sendOps(roomDo, ws, adds(4998));
+    sql.opInserts = 0;
+    expect(await sendOps(roomDo, ws, titles(1))).toMatchObject([{ type: 'error', code: 'ROOM_FULL' }]);
+    expect(sql.opInserts).toBe(0);
+  });
+
+  it('refuses an op that is too large even in parts, once and without an error', async () => {
+    const sql = new MockSqlStorage();
+    const roomDo = new RoomDurableObject(new MockDurableObjectState(sql), makeEnv());
+    const ws = await connectSocket(roomDo, 'room-parts', 'rep-a');
+    const sendInParts = async (op: CrdtOp) => {
+      ws.sent = [];
+      const text = JSON.stringify(op);
+      const total = Math.ceil(text.length / 200_000);
+      for (let index = 0; index < total; index++) {
+        const data = text.slice(index * 200_000, (index + 1) * 200_000);
+        await roomDo.webSocketMessage(
+          ws,
+          JSON.stringify({ type: 'sync:ops-part', roomId: 'r', opId: op.opId, index, total, data })
+        );
+      }
+      return ws.parsedSent();
+    };
+    expect(await sendInParts(makeTitleOp('rep-a', 1, 'x'.repeat(MAX_WORKER_OP_BYTES + 500_000)))).toMatchObject([
+      { type: 'sync:ack', opIds: [], rejectedOpIds: ['rep-a:1'] }
+    ]);
+    expect(sql.ops.size).toBe(0);
+    expect(await sendInParts(makeTitleOp('rep-a', 2, 'x'.repeat(MAX_WORKER_OP_BYTES - 1000)))).toMatchObject([
+      { type: 'sync:ack', opIds: ['rep-a:2'] }
+    ]);
+  });
+
+  describe('with a SyncEngine', () => {
+    let engine: SyncEngine;
+    let connects: number;
+    /** Size and time of every message the client sent. */
+    let messages: Array<{ bytes: number; at: number }>;
+
+    function createEngine(storage: MemoryStorageAdapter): SyncEngine {
+      const roomDo = new RoomDurableObject(new MockDurableObjectState(), makeEnv());
+      return new SyncEngine({
+        roomId: 'room-1',
+        namespace: 'ns',
+        replicaId: 'rep-a',
+        displayName: 'Test',
+        color: '#38bdf8',
+        wsUrl: 'ws://example.test/ws',
+        storage,
+        seedIfEmpty: false,
+        disableBroadcastChannel: true,
+        webSocketFactory: () => {
+          connects += 1;
+          const client: WebSocketLike = {
+            readyState: 0, send: () => undefined, close: () => undefined,
+            onopen: null, onclose: null, onerror: null, onmessage: null
+          };
+          const socket = client as { -readonly [K in keyof WebSocketLike]: WebSocketLike[K] };
+          void connectSocket(roomDo, 'room-1', 'rep-a').then((server) => {
+            server.send = (data) => void setTimeout(() => socket.onmessage?.({ data }), 5);
+            server.close = () => {
+              server.readyState = 3;
+              socket.readyState = 3;
+              setTimeout(() => socket.onclose?.({}), 5);
+            };
+            socket.send = (data) => {
+              messages.push({ bytes: Buffer.byteLength(data), at: Date.now() });
+              setTimeout(() => {
+                if (server.readyState === 1) void roomDo.webSocketMessage(server, data);
+              }, 5);
+            };
+            socket.readyState = 1;
+            socket.onopen?.({});
+          });
+          return client;
+        }
+      });
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      connects = 0;
+      messages = [];
+    });
+
+    afterEach(() => engine.dispose());
+
+    it('stays connected and below the message limit during fast typing', async () => {
+      engine = createEngine(new MemoryStorageAdapter());
+      await engine.init();
+      await vi.advanceTimersByTimeAsync(100);
+      const docId = engine.createDocument('Doc');
+      for (let i = 1; i <= 300; i++) {
+        engine.updateDocumentText(docId, 'a'.repeat(i));
+        for (const isTyping of [true, false]) {
+          engine.updatePresence({
+            activeDocId: docId, cursorAnchor: null, selectionEndAnchor: null, cursorIndex: i, isTyping
+          });
+        }
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(connects).toBe(1);
+      expect(engine.getSnapshot()).toMatchObject({ outboxCount: 0, rejectedCount: 0, syncStatus: 'synced' });
+      const busiest = messages.map(({ at }) => messages.filter((m) => m.at >= at && m.at < at + WINDOW_MS).length);
+      expect(Math.max(...busiest)).toBeLessThan(MAX_MSGS_PER_WINDOW);
+    });
+
+    it('syncs an outbox with large edits, and reports the one the server cannot store', async () => {
+      const storage = new MemoryStorageAdapter();
+      await storage.saveOutboxOps('ns', [
+        makeTitleOp('old', 1, '\u20ac"'.repeat(100_000)),
+        makeTitleOp('old', 2, 'x'.repeat(MAX_WORKER_OP_BYTES)),
+        // Together over the limit, although each of them fits.
+        ...Array.from({ length: 10 }, (_, i) => makeTitleOp('old', i + 3, '\u20ac'.repeat(30_000)))
+      ]);
+      engine = createEngine(storage);
+      await engine.init();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(engine.getSnapshot()).toMatchObject({ outboxCount: 1, rejectedCount: 1, syncStatus: 'synced' });
+      expect(engine.getSnapshot().outboxOps.map((op) => op.opId)).toEqual(['old:2']);
+      expect(connects).toBe(1);
+      expect(Math.max(...messages.map((m) => m.bytes))).toBeLessThanOrEqual(MAX_WORKER_MESSAGE_BYTES);
+    });
   });
 
   it('rejects oversized WebSocket messages', async () => {
